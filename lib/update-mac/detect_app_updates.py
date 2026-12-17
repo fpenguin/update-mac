@@ -442,7 +442,7 @@ def detect_app_store(app: AppInfo, country: str) -> Update | None:
     return None
 
 
-def main() -> int:
+def main(on_update=None) -> int:
     country = country_code()
     updates: list[Update] = []
     errors = []
@@ -486,6 +486,8 @@ def main() -> int:
         print(f"    {update.path}")
         if os.environ.get("UPDATE_MAC_DETECT_VERBOSE", "0") == "1":
             print(f"    {update.detail}")
+        if on_update:
+            on_update(update, caution.lstrip("; "))
 
     for error in sorted(errors):
         print(f"Check failed: {error}", file=sys.stderr)

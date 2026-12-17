@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import plistlib
@@ -138,6 +139,87 @@ class Fixture(unittest.TestCase):
             runner.process_entry("client", row)
             run.assert_called_once_with("/bin/ps", "-axww", "-o", "comm=", capture=True)
         self.assertFalse(runner.attempted)
+        self.assertEqual(runner.ai_prompt(), "")
+
+    def test_copy_enter(self):
+        runner = updater.Updater(False)
+        runner.unresolved("Example", "1", "2", "MacUpdater", "running", self.path)
+        runner.unresolved("Example", "1", "2", "Sparkle", path=self.path)
+        with patch("sys.stdout", new_callable=io.StringIO) as out, \
+             patch.object(out, "isatty", return_value=True), \
+             patch("sys.stdin.isatty", return_value=True), \
+             patch("builtins.input", return_value=""), patch("subprocess.run") as copy:
+            runner.print_ai_prompt()
+        prompt = copy.call_args.kwargs["input"]
+        self.assertEqual(copy.call_args.args[0], ["/usr/bin/pbcopy"])
+        self.assertIn("--- BEGIN AI PROMPT ---\n" + prompt + "\n--- END AI PROMPT ---", out.getvalue())
+        self.assertIn("ChatGPT Plus: GPT-6.3 Astra - Medium reasoning", out.getvalue())
+        self.assertIn("Claude Pro: Claude Opus 5.5 - Medium effort", out.getvalue())
+        self.assertNotIn("Recommended models:", prompt)
+        self.assertNotIn(str(self.path), prompt)
+        self.assertEqual(prompt.count("Example"), 1)
+        self.assertIn("MacUpdater: running", prompt)
+        self.assertIn("Sparkle", prompt)
+
+    def test_no_clipboard(self):
+        runner = updater.Updater(False)
+        with patch("sys.stdout", new_callable=io.StringIO) as out, \
+             patch("builtins.input", return_value="n") as ask, patch("subprocess.run") as copy:
+            runner.print_ai_prompt()
+            runner.unresolved("App", "1", "1", reason="current")
+            self.assertFalse(runner.ai_prompt())
+            runner.unresolved("App", "1", "2", reason="running")
+            runner.prompt_mode = "off"
+            runner.print_ai_prompt()
+            self.assertEqual(out.getvalue(), "")
+            runner.prompt_mode = "ask"
+            runner.print_ai_prompt()
+            ask.assert_not_called()
+            with patch.object(out, "isatty", return_value=True), patch("sys.stdin.isatty", return_value=True):
+                runner.print_ai_prompt()
+            ask.assert_called_once()
+            copy.assert_not_called()
+
+    def test_clipboard_fallback(self):
+        runner = updater.Updater(True, "copy")
+        runner.unresolved("Example\n\x1b[2J /Users/someone/private", "1", "2", "Sparkle")
+        with patch("sys.stdout", new_callable=io.StringIO) as out, \
+             patch("subprocess.run", side_effect=FileNotFoundError()) as copy:
+            runner.print_ai_prompt()
+        self.assertIn("Command-C", out.getvalue())
+        prompt = copy.call_args.kwargs["input"]
+        self.assertIn("Preview only", prompt)
+        self.assertNotIn("someone", prompt)
+        self.assertNotIn("\x1b", prompt)
+        self.assertFalse(runner.failed)
+
+    def test_partial_detector_failure(self):
+        runner = updater.Updater(False)
+        found = detector.Update("Example: Pro", "1", "2", "Sparkle", "https://private", str(self.path))
+        with patch.object(detector, "detect_sparkle", return_value=found), \
+             patch.object(detector, "detect_electron", side_effect=ValueError("private-token-123")):
+            runner.detect()
+        self.assertTrue(runner.failed)
+        self.assertIn("Example: Pro", runner.ai_prompt())
+        self.assertIn("check license", runner.ai_prompt())
+        self.assertNotIn("private", runner.ai_prompt())
+        self.assertNotIn("private-token-123", runner.ai_prompt())
+
+    def test_cask_and_failed_updates(self):
+        runner = updater.Updater(False)
+        with patch.object(updater, "cask_info", return_value={"artifacts": [{"pkg": ["file.pkg"]}]}):
+            runner.managed({"name": "example", "installed_versions": ["1"], "current_version": "2"})
+        self.assertIn("complex installer", runner.ai_prompt())
+        rows = [{"name": name, "installed_path": str(self.path), "installed_version": "1",
+                 "newest_version": "2", "auto_updatable": False} for name in ("First", "Second")]
+        with patch.object(updater, "find_client", return_value="client"), \
+             patch.object(updater, "run", return_value=json.dumps({"apps": rows})), \
+             patch.object(runner, "process_entry", side_effect=ValueError("private log")):
+            runner.macupdater()
+        self.assertTrue(runner.failed)
+        self.assertIn("First", runner.ai_prompt())
+        self.assertIn("Second", runner.ai_prompt())
+        self.assertNotIn("private log", runner.ai_prompt())
 
     def test_fake_workflow(self):
         # Run the installed logic with ONLY fake commands on PATH, even on a developer Mac.

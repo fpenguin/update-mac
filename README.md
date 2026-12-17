@@ -44,6 +44,27 @@ host and run its installer. It does not run updates or delete unrelated files.
 | `update-mac --apps-only` or `--skip-macos` | Run app and formula updates without Apple's softwareupdate step. Can combine with preview. |
 | `update-mac` | Run all passes and install all available system updates using `softwareupdate -ia --verbose`. |
 | `update-mac --version` / `--help` | Show version or usage. |
+| `update-mac --copy-prompt` | Copy the AI follow-up without asking, if there are unresolved apps. Combine with `--dry-run` for a preview. |
+| `update-mac --no-prompt` | Skip the follow-up and leave the clipboard unchanged. |
+
+### AI follow-up
+
+When app updates still need attention, review the prompt at the end of the
+run. Press **Enter** to copy just the prompt, then **Command-V** in your AI
+assistant. Type **n** and press Enter to skip. You can also select the text
+between the markers and press **Command-C**. Over SSH, the clipboard belongs
+to the Mac running the command, so manual selection may be easier.
+The terminal suggests **GPT-6.3 Astra - Medium reasoning** on ChatGPT Plus
+or **Claude Opus 5.5 - Medium effort** on Claude Pro. Both are available
+on US$20/month subscriptions, subject to usage limits and regional pricing.
+The suggestions are not part of the copied prompt.
+
+The prompt includes app names, installed and offered versions, sources and
+reasons, not raw logs or local paths. Nothing is sent to an AI service by
+the script. A preview asks for a plan only. A live run asks an authorized
+agent to verify and handle safe updates, or a chat assistant to give steps.
+Redirected input or output skips the question and leaves the clipboard
+alone unless you explicitly use `--copy-prompt`.
 
 Run as your normal user, not with sudo. Save your work first. macOS and App
 Store updates may require authentication, administrator access or a subsequent

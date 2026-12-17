@@ -1,0 +1,175 @@
+import json
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+LIB = ROOT / "lib/update-mac"
+sys.path.insert(0, str(LIB))
+import brew_fallback as fallback
+import detect_app_updates as detector
+import updater
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.root = self.home / "Applications"
+        self.path = self.root / "Bionic.app"
+        self.bundle = "ai.elementlabs.bionic"
+        self.write_app(self.path)
+        env = patch.dict(os.environ, {"HOME": str(self.home), "PATH": "/usr/bin:/bin",
+                                       "UPDATE_MAC_APP_DIRS": str(self.root)}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.app, = detector.discover_apps()
+
+    def write_app(self, path, version="1.2.0+2"):
+        contents = path / "Contents"
+        contents.mkdir(parents=True, exist_ok=True)
+        (contents / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": self.bundle, "CFBundleShortVersionString": version,
+            "CFBundleVersion": "99", "SUFeedURL": "https://example.invalid/feed",
+        }))
+
+    def test_installer(self):
+        for _ in range(2):
+            subprocess.run(["/bin/zsh", str(ROOT / "install.sh")], check=True)
+        command = self.home / ".local/bin/update-mac"
+        self.assertIn(updater.VERSION, subprocess.check_output([command, "--version"], text=True))
+        self.assertEqual((self.home / ".zshrc").read_text().count("export PATH="), 1)
+        self.assertEqual(subprocess.run([command, "--typo"], capture_output=True).returncode, 2)
+
+    def test_running(self):
+        path = Path("/Applications/LM Studio.app")
+        self.assertTrue(fallback.running(path, "  /Applications/LM Studio.app/Contents/Helpers/worker"))
+        self.assertFalse(fallback.running(path, "/tmp/LM Studio.app/Contents/MacOS/process"))
+
+    def test_fallback(self):
+        path = Path("/Applications/Bionic.app")
+        app = replace(self.app, path=path)
+        info = {"token": "lm-studio-bionic", "tap": "homebrew/cask", "version": "1.2.0,3",
+                "artifacts": [{"app": ["Bionic.app"], "target": str(path)}], "sha256": "a" * 64}
+        with patch("platform.machine", return_value="arm64"), patch.object(Path, "is_symlink", return_value=False):
+            self.assertIsNone(fallback.replacement_guard(info, app, "1.2.0+3"))
+            for changes in ({"tap": "other/tap"}, {"artifacts": [{"pkg": ["installer.pkg"]}]},
+                            {"artifacts": [{"app": ["Bionic.app"], "target": "/tmp/Bionic.app"}]},
+                            {"version": "1.2.0,4"}, {"version": "1.2.0.3"}, {"sha256": "no_check"},
+                            {"depends_on": {"arch": [{"type": "intel", "bits": 64}]}},
+                            {"caveats": "accept terms"}):
+                with self.subTest(changes=changes):
+                    self.assertTrue(fallback.replacement_guard({**info, **changes}, app, "1.2.0+3"))
+            self.assertTrue(fallback.replacement_guard(info, replace(app, bundle_id="other"), "1.2.0+3"))
+
+    def test_version_guard(self):
+        for version in ["unknown", "1.2.0+1", "1.2.0+2", "1.3-beta", "2.0", "1.3-rc1"]:
+            self.assertTrue(fallback.version_guard(self.app, version))
+        app = replace(self.app, bundle_id="com.binarynights.ForkLift-3", version="3.5")
+        self.assertIn("paid", fallback.version_guard(app, "4.0", True))
+        self.assertLess(detector.compare_versions("1.0-beta1", "1.0"), 0)
+
+    def test_sparkle(self):
+        feed = """<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+          <item><sparkle:channel>beta</sparkle:channel><sparkle:shortVersionString>1.9</sparkle:shortVersionString></item>
+          <item><enclosure sparkle:version="100" sparkle:shortVersionString="1.2.0 (100)" /></item>
+          <item><sparkle:shortVersionString>1.2</sparkle:shortVersionString>
+          <sparkle:version>101</sparkle:version><enclosure /></item>
+          <item><enclosure sparkle:version="12345"/></item>
+        </channel></rss>"""
+        with patch.object(detector, "fetch_text", return_value=feed):
+            self.assertEqual(detector.detect_sparkle(replace(self.app, version="1.2")).latest, "1.2 build 101")
+            self.assertIsNone(detector.detect_sparkle(replace(self.app, version="1.2", build="101")))
+
+    def test_bad_feed(self):
+        with patch.object(detector, "fetch_text", return_value="not XML"):
+            self.assertEqual(detector.main(), 1)
+
+    def test_store_identity(self):
+        with patch.object(detector, "fetch_json", return_value={"results": [{"bundleId": "other", "version": "50"}]}):
+            self.assertIsNone(detector.detect_app_store(replace(self.app, app_store_candidate=True), "us"))
+        self.assertEqual(detector.country_code(), "us")
+
+    def test_duplicate_subfolder(self):
+        self.write_app(self.root / "Vendor/Other.app")
+        runner = updater.Updater(False)
+        runner.inventory()
+        self.assertEqual(len(runner.duplicates), 2)
+        self.assertEqual(runner.guard(self.app, "1.3"), "duplicate bundle")
+
+    def test_failed_scan_or_invalid_list_never_updates(self):
+        for value in [subprocess.CalledProcessError(1, "scan"), "{}", "[]", '{"apps":[null]}', "not json"]:
+            runner = updater.Updater(False)
+            with patch.object(updater, "find_client", return_value="client"), \
+                 patch.object(updater, "run", side_effect=[value] if isinstance(value, Exception) else [None, value]) as run:
+                runner.attempt("scan", runner.macupdater)
+                self.assertTrue(runner.failed)
+                self.assertFalse(any("update" in call.args for call in run.call_args_list))
+
+    def test_update_verifies_disk(self):
+        runner = updater.Updater(False)
+        with patch.object(updater, "run"):
+            with self.assertRaises(ValueError):
+                runner.install(self.app, "1.3", "fake")
+        with patch.object(updater, "run", side_effect=lambda *_: self.write_app(self.path, "1.3")):
+            runner.install(self.app, "1.3", "fake")
+
+    def test_channel_guard(self):
+        runner = updater.Updater(False)
+        dropbox = replace(self.app, bundle_id="com.getdropbox.dropbox")
+        obsidian = replace(self.app, bundle_id="md.obsidian")
+        self.assertIn("beta", runner.guard(dropbox, "284.3.5251"))
+        self.assertIn("early access", runner.guard(obsidian, "1.16.1"))
+
+    def test_preview_with_candidate(self):
+        runner = updater.Updater(True)
+        runner.inventory()
+        row = {"installed_path": str(self.path), "installed_version": self.app.version,
+               "bundleidentifier_original": self.bundle, "type": "app",
+               "newest_version": "1.3", "auto_updatable": True}
+        with patch.object(updater, "run", return_value="/sbin/launchd") as run:
+            runner.process_entry("client", row)
+            run.assert_called_once_with("/bin/ps", "-axww", "-o", "comm=", capture=True)
+        self.assertFalse(runner.attempted)
+
+    def test_fake_workflow(self):
+        # Run the installed logic with ONLY fake commands on PATH, even on a developer Mac.
+        for program in ("brew", "mas", "macupdater_client", "softwareupdate", "open"):
+            file = self.home / program
+            file.write_text("""#!/bin/sh
+echo "${0##*/} $*" >> "$HOME/log"
+case "$1" in
+  outdated) echo '{"casks":[]}' ;;
+  list) echo '{"apps":[]}' ;;
+  update) exit "${FAKE_EXIT:-0}" ;;
+esac
+""")
+            file.chmod(0o755)
+        env = dict(os.environ, PATH=str(self.home), UPDATE_MAC_DETECT_THIRD_PARTY="0",
+                   UPDATE_MAC_OPEN_GUI_UPDATERS="1", UPDATE_MAC_MAS_ACCURATE="1")
+        client = self.home / "macupdater_client"
+        del env["UPDATE_MAC_APP_DIRS"]
+        code = ("import updater; updater.discover_apps = lambda: []; updater.find_client = lambda: " + repr(str(client)) +
+                "; raise SystemExit(updater.main())")
+        command = [sys.executable, "-B", "-c", code]
+        subprocess.run(command + ["--dry-run"], env=env, cwd=LIB, check=True)
+        log = self.home / "log"
+        self.assertEqual(log.read_text().splitlines(), [
+            "brew outdated --formula", "brew outdated --cask --greedy --json=v2", "mas outdated",
+            "macupdater_client scan --outdated --quiet",
+            "macupdater_client list --hide-uptodate-apps --json --quiet", "softwareupdate --list"])
+        log.unlink()
+        subprocess.run(command + ["--apps-only"], env=env, cwd=LIB, check=True)
+        self.assertNotIn("softwareupdate", log.read_text())
+        self.assertNotIn("upgrade --cask", log.read_text())
+        self.assertIn("mas update --accurate", log.read_text())
+        result = subprocess.run(command, env=dict(env, FAKE_EXIT="7"), cwd=LIB)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("softwareupdate -ia --verbose", log.read_text())

@@ -1,0 +1,8 @@
+#!/bin/zsh
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export HOMEBREW_NO_ASK=1
+if ! command -v python3 >/dev/null; then
+  echo "update-mac needs Python 3.9 or later." >&2
+  exit 1
+fi
+exec python3 -EB "${0:A:h:h}/lib/update-mac/updater.py" "$@"

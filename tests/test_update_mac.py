@@ -36,7 +36,11 @@ class Fixture(unittest.TestCase):
     def write_app(self, path, version="1.2.0+2"):
         contents = path / "Contents"
         contents.mkdir(parents=True, exist_ok=True)
+        exe = contents / "MacOS" / "Example"
+        exe.parent.mkdir(exist_ok=True)
+        exe.touch(mode=0o755)
         (contents / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleExecutable": "Example",
             "CFBundleIdentifier": self.bundle, "CFBundleShortVersionString": version,
             "CFBundleVersion": "99", "SUFeedURL": "https://example.invalid/feed",
         }))
@@ -143,6 +147,7 @@ class Fixture(unittest.TestCase):
 
     def test_copy_enter(self):
         runner = updater.Updater(False)
+        runner.inventory()
         runner.unresolved("Example", "1", "2", "MacUpdater", "running", self.path)
         runner.unresolved("Example", "1", "2", "Sparkle", path=self.path)
         with patch("sys.stdout", new_callable=io.StringIO) as out, \
@@ -163,12 +168,13 @@ class Fixture(unittest.TestCase):
 
     def test_no_clipboard(self):
         runner = updater.Updater(False)
+        runner.inventory()
         with patch("sys.stdout", new_callable=io.StringIO) as out, \
              patch("builtins.input", return_value="n") as ask, patch("subprocess.run") as copy:
             runner.print_ai_prompt()
             runner.unresolved("App", "1", "1", reason="current")
             self.assertFalse(runner.ai_prompt())
-            runner.unresolved("App", "1", "2", reason="running")
+            runner.unresolved("App", "1", "2", reason="running", path=self.path)
             runner.prompt_mode = "off"
             runner.print_ai_prompt()
             self.assertEqual(out.getvalue(), "")
@@ -182,7 +188,8 @@ class Fixture(unittest.TestCase):
 
     def test_clipboard_fallback(self):
         runner = updater.Updater(True, "copy")
-        runner.unresolved("Example\n\x1b[2J /Users/someone/private", "1", "2", "Sparkle")
+        runner.inventory()
+        runner.unresolved("Example\n\x1b[2J /Users/someone/private", "1", "2", "Sparkle", path=self.path)
         with patch("sys.stdout", new_callable=io.StringIO) as out, \
              patch("subprocess.run", side_effect=FileNotFoundError()) as copy:
             runner.print_ai_prompt()
@@ -195,6 +202,7 @@ class Fixture(unittest.TestCase):
 
     def test_partial_detector_failure(self):
         runner = updater.Updater(False)
+        runner.inventory()
         found = detector.Update("Example: Pro", "1", "2", "Sparkle", "https://private", str(self.path))
         with patch.object(detector, "detect_sparkle", return_value=found), \
              patch.object(detector, "detect_electron", side_effect=ValueError("private-token-123")):
@@ -207,11 +215,12 @@ class Fixture(unittest.TestCase):
 
     def test_cask_and_failed_updates(self):
         runner = updater.Updater(False)
+        runner.inventory()
         with patch.object(updater, "cask_info", return_value={"artifacts": [{"pkg": ["file.pkg"]}]}):
             runner.managed({"name": "example", "installed_versions": ["1"], "current_version": "2"})
-        self.assertIn("complex installer", runner.ai_prompt())
+        self.assertFalse(runner.ai_prompt())
         rows = [{"name": name, "installed_path": str(self.path), "installed_version": "1",
-                 "newest_version": "2", "auto_updatable": False} for name in ("First", "Second")]
+                 "newest_version": name, "auto_updatable": False} for name in ("First", "Second")]
         with patch.object(updater, "find_client", return_value="client"), \
              patch.object(updater, "run", return_value=json.dumps({"apps": rows})), \
              patch.object(runner, "process_entry", side_effect=ValueError("private log")):
@@ -220,6 +229,39 @@ class Fixture(unittest.TestCase):
         self.assertIn("First", runner.ai_prompt())
         self.assertIn("Second", runner.ai_prompt())
         self.assertNotIn("private log", runner.ai_prompt())
+
+    def test_deleted_before_prompt(self):
+        runner = updater.Updater(True, "copy")
+        runner.inventory()
+        runner.process_entry("client", {"installed_path": str(self.root / "Missing.app"),
+                                        "auto_updatable": False, "newest_version": "2"})
+        self.assertFalse(runner.ai_prompt())
+        runner.unresolved("Bionic", self.app.version, "2", "MacUpdater", path=self.path)
+        self.assertTrue(runner.ai_prompt())
+        (self.path / "Contents/MacOS/Example").unlink()
+        self.assertFalse(runner.ai_prompt())
+        self.write_app(self.path, "2")
+        self.assertFalse(runner.ai_prompt())
+        self.path.rename(self.root / "Moved.app")
+        with patch("subprocess.run") as copy:
+            runner.print_ai_prompt()
+            copy.assert_not_called()
+
+    def test_package_receipts(self):
+        self.bundle = "org.openvpn.client.app"
+        self.write_app(self.path, "3.9.1")
+        runner = updater.Updater(True)
+        runner.inventory()
+        runner.cask_issue({"name": "adobe-acrobat-reader", "current_version": "26.003.22210"}, "manual")
+        self.assertFalse(runner.ai_prompt())
+        runner.cask_issue({"name": "openvpn-connect", "current_version": "3.9.2,6318"}, "manual")
+        self.assertIn("3.9.2", runner.ai_prompt())
+
+    def test_libreoffice_build(self):
+        office = replace(self.app, bundle_id="org.libreoffice.script")
+        self.assertTrue(updater.matches_release(office, "26.8.4.1", "26.8.4"))
+        self.assertFalse(updater.matches_release(office, "26.8.40.1", "26.8.4"))
+        self.assertFalse(updater.matches_release(self.app, "26.8.4.1", "26.8.4"))
 
     def test_fake_workflow(self):
         # Run the installed logic with ONLY fake commands on PATH, even on a developer Mac.

@@ -78,6 +78,24 @@ def prerelease(value: str) -> bool:
     return bool(re.search(r"(?i)(?:alpha|beta|preview|nightly|canary|early[ -]?access|dev|rc|\d[ab]\d)", value))
 
 
+def channel_hold(app, latest):
+    # Some catalogs strip release-channel suffixes. Scope exceptions to the
+    # exact bundle and release, so future stable versions can still appear.
+    if app.bundle_id == "com.getdropbox.dropbox" and latest.split(".")[1:2] == ["3"]:
+        return "possible Dropbox beta; check stable release"
+    if app.bundle_id == "md.obsidian":
+        return "check in-app updater; may require early access"
+    if app.bundle_id == "org.madebypatrick.apps2samsung" and latest == "3.3.3":
+        return "Apps2Samsung 3.3.3-beta"
+    if app.bundle_id == "org.fastocr.mac" and app.version == "1.8" and latest == "1.9":
+        return "FastOCR beta distribution; stable status unverified"
+    if app.bundle_id == "org.hola.hola2e" and latest == "9.99":
+        return "unverified HolaVPN version"
+    if any(prerelease(v) for v in (app.version, app.build, latest)):
+        return "preview/beta or early-access channel"
+    return None
+
+
 def tokenize_version(value: str) -> list[tuple[int, int | str]]:
     value = str(value or "").strip()
     value = re.sub(r"^[vV]", "", value)
@@ -297,7 +315,8 @@ def detect_sparkle(app: AppInfo) -> Update | None:
     system = platform.mac_ver()[0]
     for item in root.findall(".//item"):
         channel = item.findtext(SPARKLE_NS + "channel", "").strip().lower()
-        if channel not in {"", "stable", "default"}:
+        if channel not in {"", "stable", "default"} or re.search(
+                r"(?i)\b(alpha|beta|preview|nightly|canary|early[ -]?access|rc)\d*\b", item.findtext("title", "")):
             continue
         minimum = item.findtext(SPARKLE_NS + "minimumSystemVersion", "")
         maximum = item.findtext(SPARKLE_NS + "maximumSystemVersion", "")
@@ -314,7 +333,8 @@ def detect_sparkle(app: AppInfo) -> Update | None:
             short_version = field("shortVersionString")
             build_version = field("version")
             short_version = normalize_sparkle_short_version(short_version, build_version)
-            if not (short_version or build_version) or prerelease(short_version or build_version):
+            if (not (short_version or build_version) or prerelease(short_version) or prerelease(build_version)
+                    or field("channel").lower() not in {"", "stable", "default"}):
                 continue
             if is_paid_upgrade_ceiling(app, short_version or build_version):
                 continue
@@ -403,12 +423,19 @@ def detect_electron(app: AppInfo) -> Update | None:
     return None
 
 
+def ignored(app: AppInfo) -> bool:
+    names = {name.strip().casefold() for name in os.getenv("UPDATE_MAC_IGNORE", "").split(",")
+             if name.strip()}
+    return any(value.casefold() in names for value in (app.name, app.path.stem, app.path.name, app.bundle_id))
+
+
 def detect_app_store(app: AppInfo, country: str) -> Update | None:
     lookup_all = os.environ.get("UPDATE_MAC_APP_STORE_LOOKUP_ALL", "0") == "1"
     if not app.app_store_candidate and not lookup_all:
         return None
 
-    query: dict[str, str] = {"country": country}
+    wrapped = "Wrapper" in app.info_path.relative_to(app.path).parts
+    query: dict[str, str] = {"country": country, "entity": "software" if wrapped else "macSoftware"}
     if app.app_store_id:
         query["id"] = app.app_store_id
     elif app.bundle_id:
@@ -425,12 +452,16 @@ def detect_app_store(app: AppInfo, country: str) -> Update | None:
 
     selected = None
     for result in results:
-        if app.bundle_id and result.get("bundleId") == app.bundle_id:
-            selected = result
-            break
-    if not selected and app.bundle_id:
+        if app.bundle_id and result.get("bundleId") != app.bundle_id:
+            continue
+        # Universal listings can return the mobile version even for macSoftware.
+        if (not wrapped and result.get("kind") == "software"
+                and major_version(result.get("version")) != major_version(app.version)):
+            continue
+        selected = result
+        break
+    if not selected:
         return None
-    selected = selected or results[0]
 
     latest = str(selected.get("version") or "")
     if latest and is_newer(latest, app.version):
@@ -442,7 +473,7 @@ def detect_app_store(app: AppInfo, country: str) -> Update | None:
     return None
 
 
-def main(on_update=None) -> int:
+def main(on_update=None, exclude=()) -> int:
     country = country_code()
     updates: list[Update] = []
     errors = []
@@ -465,7 +496,8 @@ def main(on_update=None) -> int:
         return found, failed
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(run_detectors, app) for app in discover_apps(errors)]
+        futures = [executor.submit(run_detectors, app) for app in discover_apps(errors)
+                   if app.path not in exclude and not ignored(app)]
         for future in as_completed(futures):
             found, failures = future.result()
             updates.extend(found)
@@ -482,12 +514,12 @@ def main(on_update=None) -> int:
     for update in updates:
         major = major_version(update.latest) != major_version(update.current)
         caution = "; check license" if major and not update.latest.startswith("build ") else ""
+        if on_update and on_update(update, caution.lstrip("; ")) is False:
+            continue
         print(f"Manual: {update.name}: {update.current} -> {update.latest} [{update.source}{caution}]")
         print(f"    {update.path}")
         if os.environ.get("UPDATE_MAC_DETECT_VERBOSE", "0") == "1":
             print(f"    {update.detail}")
-        if on_update:
-            on_update(update, caution.lstrip("; "))
 
     for error in sorted(errors):
         print(f"Check failed: {error}", file=sys.stderr)

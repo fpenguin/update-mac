@@ -59,12 +59,15 @@ or **Claude Opus 5.5 - Medium effort** on Claude Pro. Both are available
 on US$20/month subscriptions, subject to usage limits and regional pricing.
 The suggestions are not part of the copied prompt.
 
-The prompt includes app names, installed and offered versions, sources and
+The prompt includes app names, bundle IDs, installed and offered versions, sources and
 reasons, not raw logs or local paths. Nothing is sent to an AI service by
 the script. A preview asks for a plan only. A live run asks an authorized
 agent to verify and handle safe updates, or a chat assistant to give steps.
 Redirected input or output skips the question and leaves the clipboard
 alone unless you explicitly use `--copy-prompt`.
+Known beta offers and installed prerelease channels are excluded. If a built-in
+feed disagrees with an outstanding version for the same app, both versions
+are left for manual verification instead of recommending either in the prompt.
 
 Run as your normal user, not with sudo. Save your work first. macOS and App
 Store updates may require authentication, administrator access or a subsequent
@@ -78,6 +81,11 @@ restart. The command does not request an automatic restart.
 - Mac App Store: uses `mas` and the account signed in on the Mac. A live run
   installs the CLI via Homebrew if missing. Preview uses `mas outdated`.
 - MacUpdater is optional. Searches /Applications, ~/Applications and PATH.
+  A full scan runs before targeted Homebrew cask upgrades. Explicit IgnoreApps
+  paths are excluded. Finder and widget extensions alone no longer block
+  MacUpdater; active Sparkle updaters still take priority. When a MacUpdater
+  catalog is available, conflicting or additional feed results appear separately
+  for reference, outside the AI prompt.
   Runs the scan and checks the returned app identity and version. Only entries
   marked auto-updatable are sent to its updater. Targeted installs are checked
   against the on-disk bundle ID and version. No MacUpdater binaries are bundled.
@@ -106,6 +114,7 @@ Prefix a command with a setting, for example
 
 | Variable | Effect |
 | --- | --- |
+| `UPDATE_MAC_IGNORE="App One,App Two"` | Skip exact display names, app filenames or bundle IDs (case insensitive) in targeted cask upgrades, MacUpdater and built-in feed checks. Does not control bulk mas, brew output or system updates. |
 | `UPDATE_MAC_APP_STORE_COUNTRY=us` | Metadata storefront (default US regardless of locale). Does not switch accounts. |
 | `UPDATE_MAC_MAS_ACCURATE=1` | Accurate live mas checks; may initiate downloads and dialogs. Ignored in preview. |
 | `UPDATE_MAC_FORCE_QUIT=1` | Allow MacUpdater to quit running apps. Risk of unsaved work loss. |

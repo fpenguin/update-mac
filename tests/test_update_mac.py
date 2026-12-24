@@ -102,6 +102,32 @@ class Fixture(unittest.TestCase):
             self.assertIsNone(detector.detect_app_store(replace(self.app, app_store_candidate=True), "us"))
         self.assertEqual(detector.country_code(), "us")
 
+    def test_store_platform(self):
+        app = replace(self.app, app_store_candidate=True, version="1.1")
+        result = {"kind": "software", "bundleId": app.bundle_id, "version": "4.2"}
+        with patch.object(detector, "fetch_json", return_value={"results": [result]}):
+            self.assertIsNone(detector.detect_app_store(app, "us"))
+            wrapper = replace(app, info_path=app.path / "Wrapper/Runner.app/Info.plist")
+            self.assertEqual(detector.detect_app_store(wrapper, "us").latest, "4.2")
+            result["version"] = "1.2"
+            self.assertEqual(detector.detect_app_store(app, "us").latest, "1.2")
+
+    def test_quiet_reports(self):
+        runner = updater.Updater(True)
+        runner.inventory()
+        row = {"installed_path": str(self.path), "installed_version": self.app.version,
+               "bundleidentifier_original": self.bundle, "auto_updatable": False,
+               "newest_version": "1.3-beta"}
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            runner.process_entry("client", row)
+            with patch.object(updater, "cask_info", return_value={"artifacts": [{"pkg": ["a.pkg"]}]}):
+                runner.managed({"name": "adobe-acrobat-reader"})
+            os.environ["UPDATE_MAC_IGNORE"] = "Other, bionic"
+            runner.process_entry("client", dict(row, newest_version="1.3"))
+            self.assertTrue(detector.ignored(self.app))
+            self.assertEqual(out.getvalue(), "")
+            self.assertFalse(runner.ai_prompt())
+
     def test_duplicate_subfolder(self):
         self.write_app(self.root / "Vendor/Other.app")
         runner = updater.Updater(False)
@@ -219,7 +245,7 @@ class Fixture(unittest.TestCase):
         with patch.object(updater, "cask_info", return_value={"artifacts": [{"pkg": ["file.pkg"]}]}):
             runner.managed({"name": "example", "installed_versions": ["1"], "current_version": "2"})
         self.assertFalse(runner.ai_prompt())
-        rows = [{"name": name, "installed_path": str(self.path), "installed_version": "1",
+        rows = [{"name": name, "outdated": 1, "installed_path": str(self.path), "installed_version": "1",
                  "newest_version": name, "auto_updatable": False} for name in ("First", "Second")]
         with patch.object(updater, "find_client", return_value="client"), \
              patch.object(updater, "run", return_value=json.dumps({"apps": rows})), \
@@ -263,6 +289,90 @@ class Fixture(unittest.TestCase):
         self.assertFalse(updater.matches_release(office, "26.8.40.1", "26.8.4"))
         self.assertFalse(updater.matches_release(self.app, "26.8.4.1", "26.8.4"))
 
+    def test_extension_and_active_updater(self):
+        runner = updater.Updater(False)
+        runner.inventory()
+        row = dict(installed_path=str(self.path), installed_version=self.app.version,
+                   bundleidentifier_original=self.bundle, newest_version="1.3",
+                   auto_updatable=True, type="app", outdated=1)
+        extension = str(self.path / "Contents/PlugIns/Test.appex/Contents/MacOS/Test")
+        with patch.object(updater, "run", return_value=extension), patch.object(runner, "install") as install:
+            runner.process_entry("client", row)
+            install.assert_called_once_with(self.app, "1.3", "client", "update", "--quiet", str(self.path))
+            self.assertEqual(runner.guard(self.app, "1.3"), "running")
+        spark = str(self.path / "Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate")
+        with patch.object(updater, "run", return_value=spark), patch.object(runner, "install") as install:
+            runner.process_entry("client", row)
+            install.assert_not_called()
+        self.assertIn("status check only", runner.ai_prompt())
+        self.assertIn("Sparkle updater active", runner.ai_prompt())
+
+    def test_prompt_requires_complete_accounting(self):
+        self.bundle = "example.other"
+        self.write_app(self.root / "Other.app")
+        runner = updater.Updater(False)
+        runner.inventory()
+        for app in runner.apps.values():
+            runner.unresolved(app.name, app.version, "1.3", "MacUpdater", "running", app.path)
+        prompt = runner.ai_prompt()
+        self.assertIn("all 2 records", prompt)
+        self.assertIn("continue with the others", prompt)
+        self.assertIn("one row per record", prompt)
+        self.assertIn("not attempted", prompt)
+
+    def test_channel_holds(self):
+        runner = updater.Updater(False)
+        for bundle, current, offered in [
+            ("org.madebypatrick.apps2samsung", "3.3.1", "3.3.3"),
+            ("org.fastocr.mac", "1.8", "1.9"),
+            ("com.lujjjh.LinearMouse", "0.14.0-beta.1", "0.14.0"),
+            ("org.hola.hola2e", "4.4", "9.99"),
+        ]:
+            app = replace(self.app, bundle_id=bundle, version=current)
+            runner.apps[self.path] = app
+            self.assertTrue(runner.guard(app, offered, True))
+            runner.unresolved(app.name, current, offered, path=self.path)
+            self.assertFalse(runner.ai_items)
+        self.assertIsNone(detector.channel_hold(replace(self.app, bundle_id="org.madebypatrick.apps2samsung"), "3.3.4"))
+
+    def test_conflicting_offers(self):
+        runner = updater.Updater(True)
+        runner.inventory()
+        runner.unresolved("Bionic", self.app.version, "1.5.1", "MacUpdater", path=self.path)
+        self.assertIn(self.bundle, runner.ai_prompt())
+        found = detector.Update("Bionic", self.app.version, "1.6", "Sparkle", "", str(self.path))
+        with patch.object(detector, "detect_sparkle", return_value=found):
+            runner.detect()
+        self.assertIn("1.5.1 vs 1.6", runner.references[0])
+        self.assertFalse(runner.ai_prompt())
+
+    def test_numeric_sparkle_preview(self):
+        feed = """<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+          <item><title>2.0 Beta 1</title><enclosure sparkle:shortVersionString="2.0"/></item>
+          <item><enclosure sparkle:shortVersionString="3.0" sparkle:version="300-rc1"/></item>
+          <item><enclosure sparkle:shortVersionString="4.0" sparkle:channel="beta"/></item>
+        </channel></rss>"""
+        with patch.object(detector, "fetch_text", return_value=feed):
+            self.assertIsNone(detector.detect_sparkle(self.app))
+
+    def test_reference_only(self):
+        runner = updater.Updater(True)
+        runner.inventory()
+        runner.catalog = {self.path: {"outdated": 0}}
+        found = detector.Update("Bionic", self.app.version, "1.3", "Sparkle", "", str(self.path))
+        with patch.object(detector, "detect_sparkle", return_value=found):
+            runner.detect()
+        self.assertTrue(runner.references)
+        self.assertFalse(runner.ai_prompt())
+
+    def test_import_ignored(self):
+        runner = updater.Updater(True)
+        prefs = plistlib.dumps({"IgnoreApps": [str(self.path)]})
+        with patch.object(updater, "find_client", return_value="client"), patch("subprocess.check_output", return_value=prefs):
+            runner.inventory()
+        self.assertNotIn(self.path, runner.apps)
+        self.assertIn(self.path, runner.excluded)
+
     def test_fake_workflow(self):
         # Run the installed logic with ONLY fake commands on PATH, even on a developer Mac.
         for program in ("brew", "mas", "macupdater_client", "softwareupdate", "open"):
@@ -287,8 +397,8 @@ esac
         log = self.home / "log"
         self.assertEqual(log.read_text().splitlines(), [
             "brew outdated --formula", "brew outdated --cask --greedy --json=v2", "mas outdated",
-            "macupdater_client scan --outdated --quiet",
-            "macupdater_client list --hide-uptodate-apps --json --quiet", "softwareupdate --list"])
+            "macupdater_client scan --quiet",
+            "macupdater_client list --json --quiet", "softwareupdate --list"])
         log.unlink()
         subprocess.run(command + ["--apps-only"], env=env, cwd=LIB, check=True)
         self.assertNotIn("softwareupdate", log.read_text())
